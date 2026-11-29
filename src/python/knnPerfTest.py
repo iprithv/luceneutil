@@ -36,8 +36,19 @@ log_base_name = f"knnPerfTest.py_{log_timestamp}"
 os.makedirs(TOOL_LOGS_DIR, exist_ok=True)
 log_path = f"{TOOL_LOGS_DIR}/{log_base_name}.log"
 console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.WARNING)
+console_handler.setLevel(logging.INFO)
 logging.basicConfig(level=logging.DEBUG, format="%(levelname)s: %(message)s", handlers=[logging.FileHandler(log_path), console_handler])
+
+
+class ConsoleLogFormatter(logging.Formatter):
+  def format(self, record):  # noqa: PLR6301
+    if record.levelno <= logging.INFO:
+      return record.message
+    return f"\x1b[31m{record.levelname}: {record.message}\x1b[0m"
+
+
+console_handler.setFormatter(ConsoleLogFormatter())
+
 
 try:
   import numpy as np  # noqa: F401  imported here so the helpful error fires at startup if env is broken
@@ -175,10 +186,13 @@ if CONFIRM_SIMD_ASM_MODE and PERF_EXE is None:
 #   javac -d build -cp /l/trunk/lucene/core/build/libs/lucene-core-10.0.0-SNAPSHOT.jar:/l/trunk/lucene/join/build/libs/lucene-join-10.0.0-SNAPSHOT.jar src/main/knn/*.java src/main/WikiVectors.java src/main/perf/VectorDictionary.java
 #
 
-NOISY = True
-
 # TODO
 #  - can we expose greediness (global vs local queue exploration in KNN search) here?
+
+# set to a DBpedia OpenAI variant (e.g. "openai3-large-trunc1024d") to test those vectors instead of Cohere;
+# see run_knn_benchmark, or pass --dbpedia-variant
+DBPEDIA_VARIANTS = ("openai3-large-trunc1024d", "openai3-large-trunc1536d", "openai3-large-3072d", "ada002-1536d")
+DBPEDIA_VARIANT = None
 
 # test parameters. This script will run KnnGraphTester on every combination of these parameters
 PARAMS = {
@@ -191,7 +205,11 @@ PARAMS = {
   "numSearchThread": (4,),
   "encoding": ("float32",),
   "metric": ("dot_product",),
-  "quantizeBits": (1, 2, 4),
+  "quantizeBits": (
+    1,
+    2,
+    4,
+  ),
   "overSample": (
     1,
     2,
@@ -278,9 +296,8 @@ SMELL_VECTORS_ENABLED = True
 
 
 def smell_vectors(dim, file_name, label):
-  """Sync IO_METHOD/NOISY into smell_vectors module then run the smell."""
+  """Sync IO_METHOD into smell_vectors module then run the smell."""
   _smell.IO_METHOD = IO_METHOD
-  _smell.NOISY = NOISY
   _smell.smell_vectors(dim, file_name, label)
 
 
@@ -535,7 +552,7 @@ def print_run_summary(values):
     assert combos == 1
     logger.info("will run single warmup+test with these params:\n%s", msg)
   else:
-    logger.info("will run {%s} total warmups+tests with all combinations of:\n%s", combos, msg)
+    logger.info("will run %s total warmups+tests with all combinations of:\n%s", combos, msg)
 
 
 METRIC_LABELS = {
@@ -1235,16 +1252,46 @@ def run_knn_benchmark(checkout, values, log_path):
   # Cohere Wikipedia en vectors - see cohere-v3-README.txt -- download your copy with "initial_setup.py -download"
   v3 = True
 
-  if v3:
+  # DBpedia OpenAI vectors (950K docs, 50K queries) - see dbpedia-openai3-README.txt.  Set to one of
+  # the variants below to use them instead of Cohere; download your copy with e.g.:
+  #
+  #   python src/python/initial_setup.py --dbpedia trunc1024d
+  #
+  # all variants are unit-length so use "metric": ("dot_product",), and keep ndoc <= 950_000 and
+  # nquery <= 50_000.  Lucene's default max is 1024 dims; KnnGraphTester raises it (HighDimsKnnVectorsFormat)
+  # so the 1536d and 3072d variants work too.  You can also pick a variant with --dbpedia-variant.
+  dbpedia_variant = DBPEDIA_VARIANT
+  # dbpedia_variant = "openai3-large-trunc1024d"  # text-embedding-3-large, first 1024 dims, re-normalized
+  # dbpedia_variant = "openai3-large-trunc1536d"  # text-embedding-3-large, first 1536 dims, re-normalized
+  # dbpedia_variant = "openai3-large-3072d"       # text-embedding-3-large, full 3072 dims
+  # dbpedia_variant = "ada002-1536d"              # text-embedding-ada-002
+
+  beastly = os.path.exists("/l/logs.nightly")
+
+  data_path = f"{constants.BASE_DIR}/data"
+  if dbpedia_variant is not None:
+    dim = int(re.search(r"(\d+)d$", dbpedia_variant).group(1))
+    # use the original copy on hosts that have it, else your download in ../data
+    dbpedia_path = "/lucenedata/qdrant/dbpedia-openai3"
+    if not os.path.exists(f"{dbpedia_path}/dbpedia-{dbpedia_variant}.docs.vec"):
+      dbpedia_path = data_path
+    doc_vectors = f"{dbpedia_path}/dbpedia-{dbpedia_variant}.docs.vec"
+    query_vectors = f"{dbpedia_path}/dbpedia-{dbpedia_variant}.queries.vec"
+  elif v3:
     dim = 1024
-    doc_vectors = "/lucenedata/enwiki/cohere-v3/cohere-v3-wikipedia-en-scattered-1024d.docs.vec"
-    query_vectors = "/lucenedata/enwiki/cohere-v3/cohere-v3-wikipedia-en-scattered-1024d.queries.vec"
+    if beastly:
+      doc_vectors = "/lucenedata/enwiki/cohere-v3/cohere-v3-wikipedia-en-scattered-1024d.docs.vec"
+      query_vectors = "/lucenedata/enwiki/cohere-v3/cohere-v3-wikipedia-en-scattered-1024d.queries.vec"
+    else:
+      doc_vectors = f"{data_path}/cohere-v3-wikipedia-en-scattered-1024d.docs.first1M.vec"
+      query_vectors = f"{data_path}/cohere-v3-wikipedia-en-scattered-1024d.queries.first200K.vec"
   else:
     dim = 768
-    doc_vectors = f"%s/data/cohere-wikipedia-docs-{dim}d.vec" % constants.BASE_DIR
-    query_vectors = f"%s/data/cohere-wikipedia-queries-{dim}d.vec" % constants.BASE_DIR
+    doc_vectors = f"{data_path}/cohere-wikipedia-docs-{dim}d.vec"
+    query_vectors = f"{data_path}/cohere-wikipedia-queries-{dim}d.vec"
 
-  # dim = 768
+  # parentJoin_meta_file = f"{constants.BASE_DIR}/data/{'cohere-wikipedia'}-metadata.csv"
+
   # doc_vectors = '/lucenedata/enwiki/enwiki-20120502-lines-1k-mpnet.vec'
   # query_vectors = '/lucenedata/enwiki/enwiki-20120502.mpnet.vec'
   # dim = 384
@@ -1253,14 +1300,6 @@ def run_knn_benchmark(checkout, values, log_path):
   # dim = 300
   # doc_vectors = '%s/data/enwiki-20120502-lines-1k-300d.vec' % constants.BASE_DIR
   # query_vectors = '%s/luceneutil/tasks/vector-task-300d.vec' % constants.BASE_DIR
-
-  # Cohere dataset
-  # dim = 768
-  # doc_vectors = f"{constants.BASE_DIR}/data/cohere-wikipedia-docs-{dim}d.vec"
-  # query_vectors = f"{constants.BASE_DIR}/data/cohere-wikipedia-queries-{dim}d.vec"
-  # doc_vectors = f"/lucenedata/enwiki/{'cohere-wikipedia'}-docs-{dim}d.vec"
-  # query_vectors = f"/lucenedata/enwiki/{'cohere-wikipedia'}-queries-{dim}d.vec"
-  # parentJoin_meta_file = f"{constants.BASE_DIR}/data/{'cohere-wikipedia'}-metadata.csv"
 
   jfr_output = f"{constants.LOGS_DIR}/knn-perf-test.jfr"
 
@@ -1283,8 +1322,7 @@ def run_knn_benchmark(checkout, values, log_path):
 
   cmd += ["knn.KnnGraphTester"]
 
-  if NOISY:
-    print_run_summary(values)
+  print_run_summary(values)
 
   if SMELL_VECTORS_ENABLED:
     smell_vectors(dim, doc_vectors, "docs")
@@ -1394,7 +1432,6 @@ def run_knn_benchmark(checkout, values, log_path):
         # '-numMergeThread', '8', '-numMergeWorker', '8',
         #'-forceMerge',
         #'-stats',
-        #'-quiet'
       ]
     )
 
@@ -1417,10 +1454,10 @@ def run_knn_benchmark(checkout, values, log_path):
       perf_stat_simd_file = get_unique_log_name(log_path, "perf-simd").replace(".log", ".txt")
       this_cmd = wrap_cmd_with_perf_stat_simd(this_cmd, perf_stat_simd_file)
 
-    if NOISY:
-      logger.debug("  cmd: %s", this_cmd)
-    else:
-      cmd += ["-quiet"]
+    if logger.level > logging.DEBUG:
+      this_cmd += ["-quiet"]
+
+    logger.debug("  cmd: %s", this_cmd)
 
     # hint that we will read the vectors files, to get the OS starting on the I/O now:
     vec_size_bytes = dim * 4
@@ -1495,6 +1532,7 @@ def run_knn_benchmark(checkout, values, log_path):
         if m is not None:
           all_distances_sample_every_n = int(m.group(1).strip())
         if "Exception in" in line:
+          logger.error(line)
           hit_exception = True
     finally:
       if DO_PS:
@@ -1605,8 +1643,11 @@ def write_vmstat_pretties(vmstat_log_file_name, full_cmd):
   cwd = os.getcwd()
   try:
     # TODO: optimize to single shared copy!
-    # TODO: don't hardwire version / full path to this js file!
-    shutil.copy("/usr/share/gnuplot/6.0/js/gnuplot_svg.js", vmstat_dir_name)
+    # /usr/share/gnuplot holds a per-version dir (e.g. 6.0) but may hold other files too (e.g. gnuplot.gih)
+    gnuplot_svg_js = sorted(Path("/usr/share/gnuplot").glob("*/js/gnuplot_svg.js"))
+    if not gnuplot_svg_js:
+      raise RuntimeError("could not find /usr/share/gnuplot/<version>/js/gnuplot_svg.js")
+    shutil.copy(gnuplot_svg_js[-1], vmstat_dir_name)
     shutil.copy(f"{constants.BENCH_BASE_DIR}/src/vmstat/index.html.template", f"{vmstat_dir_name}/index.html")
 
     # because gnuplot needs to be in this directory (?)
@@ -1899,7 +1940,7 @@ def print_cpu_info():
   else:
     msg += "  bugs: none\n"
 
-  logger.info(msg)
+  logger.debug(msg)
 
 
 def format_memory_kb(value_str):
@@ -1981,7 +2022,7 @@ def print_mem_info():
     msg += "  used RAM: unknown\n"
 
   msg += f"  dirty RAM: {format_memory_kb(mem_dirty) if mem_dirty != 'unknown' else 'unknown'}"
-  logger.info(msg)
+  logger.debug(msg)
 
 
 def check_knn_compiled():
@@ -2237,13 +2278,24 @@ if __name__ == "__main__":
     action="store_true",
     help="Skip the per-dim distribution smell-test of doc/query .vec files (enabled by default).",
   )
-  parser.add_argument("--verbose", action="store_true", help="print info-level log messages")
+  parser.add_argument("--verbose", action="store_true", help="log at debug level")
+  parser.add_argument("--quiet", action="store_true", help="log at warn level")
+  parser.add_argument("--dbpedia-variant", choices=DBPEDIA_VARIANTS, help="test these DBpedia OpenAI vectors instead of Cohere (see dbpedia-openai3-README.txt)")
   n = parser.parse_args()
+  if n.dbpedia_variant is not None:
+    globals()["DBPEDIA_VARIANT"] = n.dbpedia_variant
   if n.no_smell_vectors:
     # mutate the module-level flag so run_knn_benchmark sees it
     globals()["SMELL_VECTORS_ENABLED"] = False
     globals()["CHECK_QUERY_DOC_MODEL_CONSISTENCY"] = False
   if n.verbose:
+    if n.quiet:
+      print("--verbose and --quiet are incompatible")
+      raise SystemExit(1)
+    console_handler.setLevel(logging.DEBUG)
+  elif n.quiet:
+    console_handler.setLevel(logging.WARNING)
+  else:
     console_handler.setLevel(logging.INFO)
 
   constants.check_java_home()

@@ -19,6 +19,7 @@ package knn;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -51,6 +52,7 @@ import java.util.concurrent.atomic.LongAdder;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.KnnVectorsWriter;
 import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.codecs.lucene104.Lucene104HnswScalarQuantizedVectorsFormat;
 import org.apache.lucene.codecs.lucene104.Lucene104ScalarQuantizedVectorsFormat;
@@ -68,6 +70,8 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
+import org.apache.lucene.index.SegmentReadState;
+import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.StandardDirectoryReader;
 import org.apache.lucene.index.StoredFields;
@@ -775,6 +779,10 @@ public class KnnGraphTester implements FormatterLogger {
         Files.writeString(forceMergeTimePath(indexPath), String.valueOf(forceMergeTimeSec));
       }
     }
+    {
+      PrintStream out = new PrintStream(Files.newOutputStream(indexPath.resolve("hnsw-stats.tsv")));
+      HnswStat.printIndexStats(out, indexPath.toString(), HnswStat.PrintFormat.Tsv);
+    }
     if (filterStrategy == FilterStrategy.INDEX_TIME_SPARSE) {
       printIndexStatistics(indexPath, KNN_FIELD_FILTERED);
     } else {
@@ -1441,7 +1449,7 @@ public class KnnGraphTester implements FormatterLogger {
             }
           }
           ThreadDetails endThreadDetails = new ThreadDetails();
-          perf.SearchPerfTest.ElapsedMSAndCoreCount elapsed = endThreadDetails.subtract(startThreadDetails);
+          perf.SearchPerfTest.ElapsedMSAndCoreCount elapsed = endThreadDetails.subtract(startThreadDetails, !quiet);
           elapsedMS = TimeUnit.NANOSECONDS.toMillis(endThreadDetails.ns - startThreadDetails.ns);
           if (elapsed != null) {
             totalCpuTimeMS = (long) (elapsed.avgCPUCount() * elapsedMS);
@@ -1610,9 +1618,9 @@ public class KnnGraphTester implements FormatterLogger {
     }
 
     log("collected %d total HNSW traversal scores across %d queries\n", totalScoreCount, numQueryVectors);
-    System.out.println("HNSW_TRAVERSAL_SCORES_PATH: " + scoresPath.toAbsolutePath());
-    System.out.println("HNSW_TRAVERSAL_METRIC: " + metric);
-    System.out.println("HNSW_TRAVERSAL_NUM_QUERIES: " + numQueryVectors);
+    log("HNSW_TRAVERSAL_SCORES_PATH: " + scoresPath.toAbsolutePath());
+    log("HNSW_TRAVERSAL_METRIC: " + metric);
+    log("HNSW_TRAVERSAL_NUM_QUERIES: " + numQueryVectors);
   }
 
   private static double nsToSec(long ns) {
@@ -1740,8 +1748,8 @@ public class KnnGraphTester implements FormatterLogger {
   private RecallResult checkResults(int[][] results, int[][] nn) {
     long totalMatches = 0, totalBaselineCount = 0, totalCandidateCount = 0;
     for (int i = 0; i < results.length; i++) {
-      // System.out.println("compare " + Arrays.toString(nn[i]) + " to ");
-      // System.out.println(Arrays.toString(results[i]));
+      // log("compare " + Arrays.toString(nn[i]) + " to ");
+      // log(Arrays.toString(results[i]));
       totalBaselineCount += nn[i].length;
       totalCandidateCount += results[i].length;
       totalMatches += compareNN(nn[i], results[i]);
@@ -1841,8 +1849,8 @@ public class KnnGraphTester implements FormatterLogger {
     }
 
     if (result.scores() != null) {
-      System.out.println("EXACT_NN_SCORES_PATH: " + scoresPath.toAbsolutePath());
-      System.out.println("EXACT_NN_METRIC: " + metric);
+      log("EXACT_NN_SCORES_PATH: " + scoresPath.toAbsolutePath());
+      log("EXACT_NN_METRIC: " + metric);
     }
 
     return result;
@@ -1986,9 +1994,9 @@ public class KnnGraphTester implements FormatterLogger {
     log("all-distances: sampled %d scores (1-in-%d), wrote to \"%s\", took %.3f sec\n",
         totalSampled, allDistancesSampleEveryN, outputPath, elapsedMS / 1000.);
 
-    System.out.println("ALL_DISTANCES_SCORES_PATH: " + outputPath.toAbsolutePath());
-    System.out.println("ALL_DISTANCES_METRIC: " + metric);
-    System.out.println("ALL_DISTANCES_SAMPLE_EVERY_N: " + allDistancesSampleEveryN);
+    log("ALL_DISTANCES_SCORES_PATH: " + outputPath.toAbsolutePath());
+    log("ALL_DISTANCES_METRIC: " + metric);
+    log("ALL_DISTANCES_SAMPLE_EVERY_N: " + allDistancesSampleEveryN);
   }
 
   class ComputeAllDistancesSampledTask implements Callable<Void> {
@@ -2373,15 +2381,55 @@ public class KnnGraphTester implements FormatterLogger {
       } else {
         rerankFormat = null;
       }
+      final KnnVectorsFormat mainFormat = new HighDimsKnnVectorsFormat(knnVectorsFormat);
+      final KnnVectorsFormat highDimsRerankFormat = rerankFormat == null ? null : new HighDimsKnnVectorsFormat(rerankFormat);
       return new Lucene104Codec() {
           @Override
           public KnnVectorsFormat getKnnVectorsFormatForField(String field) {
               if (field.equals(KNN_FIELD_RERANK)) {
-                return rerankFormat;
+                return highDimsRerankFormat;
               }
-              return knnVectorsFormat;
+              return mainFormat;
           }
       };
+  }
+
+  // max vector dims we allow at indexing time, above Lucene's default KnnVectorsFormat.DEFAULT_MAX_DIMENSIONS (1024),
+  // so we can test e.g. 1536d / 3072d OpenAI embeddings
+  static final int MAX_DIMENSIONS = 4096;
+
+  /**
+   * Delegates everything to the wrapped format but raises {@link #getMaxDimensions}, which Lucene only checks
+   * at indexing time.  Uses the delegate's SPI name, so the per-field format records that name and segments
+   * are read back with the normal (unwrapped) SPI-registered format.
+   */
+  static final class HighDimsKnnVectorsFormat extends KnnVectorsFormat {
+    private final KnnVectorsFormat delegate;
+
+    HighDimsKnnVectorsFormat(KnnVectorsFormat delegate) {
+      super(delegate.getName());
+      this.delegate = delegate;
+    }
+
+    @Override
+    public KnnVectorsWriter fieldsWriter(SegmentWriteState state) throws IOException {
+      return delegate.fieldsWriter(state);
+    }
+
+    @Override
+    public KnnVectorsReader fieldsReader(SegmentReadState state) throws IOException {
+      return delegate.fieldsReader(state);
+    }
+
+    @Override
+    public int getMaxDimensions(String fieldName) {
+      return Math.max(MAX_DIMENSIONS, delegate.getMaxDimensions(fieldName));
+    }
+
+    @Override
+    public String toString() {
+      return delegate.toString();
+    }
   }
 
   private static void usage() {
